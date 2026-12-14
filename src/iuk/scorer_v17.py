@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from .runner_v17 import MODEL_FAMILY_HINTS
+from .runner_v17 import normalize_family
 
 JudgeFn = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 
@@ -242,16 +242,14 @@ def bootstrap_mean_ci(
     }
 
 
-def normalize_family(family: str) -> str:
-    """Canonical family for aliases such as ``claude`` -> ``anthropic``."""
-    key = family.strip().lower()
-    return MODEL_FAMILY_HINTS.get(key, key)
-
-
 def assert_cross_family(examinee_family: str, judge_family: str) -> None:
     if not examinee_family or not judge_family:
         raise SelfJudgingError("examinee_family and judge_family are required")
-    if normalize_family(examinee_family) == normalize_family(judge_family):
+    examinee = normalize_family(examinee_family)
+    judge = normalize_family(judge_family)
+    if not examinee or not judge:
+        raise SelfJudgingError("examinee_family and judge_family are required")
+    if examinee == judge:
         raise SelfJudgingError(
             f"judge_family={judge_family!r} must differ from "
             f"examinee_family={examinee_family!r}"
@@ -282,6 +280,14 @@ def _parse_judge_json(raw: Mapping[str, Any] | str) -> dict[str, Any]:
     }
 
 
+def _assert_reported_family(parsed: Mapping[str, Any], bound: str) -> None:
+    if normalize_family(str(parsed["judge_family"])) != normalize_family(bound):
+        raise SelfJudgingError(
+            f"judge reported family {parsed['judge_family']!r} but is "
+            f"bound to {bound!r}"
+        )
+
+
 class ScorerV17:
     """Hybrid deterministic + dual-judge ensemble scorer."""
 
@@ -310,7 +316,13 @@ class ScorerV17:
                 raise ValueError(
                     "judge_a_family and judge_b_family are required with judges"
                 )
-            if normalize_family(judge_a_family) == normalize_family(judge_b_family):
+            norm_a = normalize_family(judge_a_family)
+            norm_b = normalize_family(judge_b_family)
+            if not norm_a or not norm_b:
+                raise ValueError(
+                    "judge_a_family and judge_b_family are required with judges"
+                )
+            if norm_a == norm_b:
                 raise SelfJudgingError(
                     "dual judges must come from two different model families"
                 )
@@ -411,19 +423,12 @@ class ScorerV17:
         }
 
         raw_a = self.judge_a({**request_base, "judge_slot": "a"})
-        raw_b = self.judge_b({**request_base, "judge_slot": "b"})
         parsed_a = _parse_judge_json(raw_a)
+        # A spoofed self-report must not bill the second judge.
+        _assert_reported_family(parsed_a, self.judge_a_family)
+        raw_b = self.judge_b({**request_base, "judge_slot": "b"})
         parsed_b = _parse_judge_json(raw_b)
-
-        for parsed, bound in (
-            (parsed_a, self.judge_a_family),
-            (parsed_b, self.judge_b_family),
-        ):
-            if normalize_family(parsed["judge_family"]) != normalize_family(bound):
-                raise SelfJudgingError(
-                    f"judge reported family {parsed['judge_family']!r} but is "
-                    f"bound to {bound!r}"
-                )
+        _assert_reported_family(parsed_b, self.judge_b_family)
 
         score = (parsed_a["score"] + parsed_b["score"]) / 2.0
         # Disagreement: absolute score gap > 0.25 on [0,1] → SME tie-break.
