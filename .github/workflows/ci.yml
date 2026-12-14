@@ -24,7 +24,7 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
 
       - name: Python syntax check
-        run: python -m compileall -q mastery_gate tests
+        run: python -m compileall -q mastery_gate src tests
 
       - name: Unit tests
         run: python -m pytest -q
