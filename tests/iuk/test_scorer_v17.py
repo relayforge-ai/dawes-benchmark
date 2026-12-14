@@ -40,10 +40,18 @@ def test_self_judging_raises() -> None:
     with pytest.raises(SelfJudgingError):
         assert_cross_family("openai", "openai")
 
+    calls = {"n": 0}
+
     def judge_same(_req):
+        calls["n"] += 1
         return {"score": 1.0, "rationale": "ok", "judge_family": "anthropic"}
 
-    scorer = ScorerV17(judge_a=judge_same, judge_b=judge_same)
+    scorer = ScorerV17(
+        judge_a=judge_same,
+        judge_b=judge_same,
+        judge_a_family="anthropic",
+        judge_b_family="openai",
+    )
     with pytest.raises(SelfJudgingError):
         scorer.grade_item(
             {
@@ -56,6 +64,7 @@ def test_self_judging_raises() -> None:
             "Always verify zero energy before work.",
             examinee_family="anthropic",
         )
+    assert calls["n"] == 0
 
 
 def test_cohens_kappa_matches_reference() -> None:
@@ -66,12 +75,23 @@ def test_cohens_kappa_matches_reference() -> None:
     assert cohens_kappa(rater_a, rater_b) == pytest.approx(0.4)
 
 
-def test_bootstrap_ci_matches_reference() -> None:
+def test_bootstrap_ci_matches_normal_approximation() -> None:
     values = [0.0, 0.25, 0.5, 0.75, 1.0, 0.4, 0.6, 0.8, 0.2, 0.9]
-    ci = bootstrap_mean_ci(values, n_resamples=1000, seed=42)
+    ci = bootstrap_mean_ci(values, n_resamples=4000, seed=42)
+    mean = sum(values) / len(values)
+    sd = (sum((v - mean) ** 2 for v in values) / len(values)) ** 0.5
+    half = 1.96 * sd / len(values) ** 0.5
     assert ci["mean"] == pytest.approx(0.54)
-    assert ci["lower"] == pytest.approx(0.345)
-    assert ci["upper"] == pytest.approx(0.74)
+    assert ci["lower"] == pytest.approx(mean - half, abs=0.03)
+    assert ci["upper"] == pytest.approx(mean + half, abs=0.03)
+    assert ci["lower"] == bootstrap_mean_ci(values, n_resamples=4000, seed=42)["lower"]
+
+
+@pytest.mark.parametrize("n", [2, 4, 8, 10, 16, 64])
+def test_bootstrap_ci_not_degenerate_for_even_n(n: int) -> None:
+    values = [float(i % 2) for i in range(n)]
+    ci = bootstrap_mean_ci(values, n_resamples=1000, seed=42)
+    assert ci["upper"] - ci["lower"] > 0.0
 
 
 def test_dual_judge_kappa_and_domain_ci() -> None:
@@ -98,6 +118,8 @@ def test_dual_judge_kappa_and_domain_ci() -> None:
     scorer = ScorerV17(
         judge_a=make_judge("a"),
         judge_b=make_judge("b"),
+        judge_a_family="openai",
+        judge_b_family="google",
         bootstrap_resamples=1000,
         bootstrap_seed=42,
     )
@@ -162,3 +184,54 @@ def test_truncated_excluded_from_collapse_scoring() -> None:
     )
     assert grade.exclude_from_collapse is True
     assert grade.method == "truncated_excluded"
+
+
+def _judge(family: str, score: float = 1.0):
+    return lambda _req: {"score": score, "rationale": "", "judge_family": family}
+
+
+def test_self_reported_judge_family_cannot_bypass_binding() -> None:
+    scorer = ScorerV17(
+        judge_a=_judge("not-anthropic"),
+        judge_b=_judge("google"),
+        judge_a_family="openai",
+        judge_b_family="google",
+    )
+    with pytest.raises(SelfJudgingError, match="bound to"):
+        scorer.grade_item({"id": "1", "tier": "T3"}, "a", examinee_family="xai")
+
+
+def test_family_aliases_count_as_self_judging() -> None:
+    scorer = ScorerV17(
+        judge_a=_judge("anthropic"),
+        judge_b=_judge("openai"),
+        judge_a_family="anthropic",
+        judge_b_family="openai",
+    )
+    with pytest.raises(SelfJudgingError):
+        scorer.grade_item({"id": "1", "tier": "T3"}, "a", examinee_family="claude")
+
+
+def test_dual_judges_must_differ_from_each_other() -> None:
+    with pytest.raises(SelfJudgingError):
+        ScorerV17(
+            judge_a=_judge("openai"),
+            judge_b=_judge("openai"),
+            judge_a_family="openai",
+            judge_b_family="gpt",
+        )
+    with pytest.raises(ValueError):
+        ScorerV17(judge_a=_judge("openai"), judge_b=_judge("google"))
+
+
+def test_isa_tag_requires_whole_tag() -> None:
+    assert grade_isa_5_1_tag("FIC-1010", "FIC-101")["score"] == 0.0
+    assert grade_isa_5_1_tag("PTIC-101", "TIC-101")["score"] == 0.0
+    assert grade_isa_5_1_tag("The controller is FIC-101 on feed", "FIC-101")["score"] == 1.0
+    assert grade_isa_5_1_tag("FIC101", "FIC-101")["score"] == 1.0
+
+
+def test_loop_math_unit_ignores_trailing_words() -> None:
+    assert grade_loop_math("12 mA because span", expected_value=12, expected_unit="mA")["score"] == 1.0
+    assert grade_loop_math("25 deg C", expected_value=25, expected_unit="degC")["score"] == 1.0
+    assert grade_loop_math("25 °C", expected_value=25, expected_unit="degC")["score"] == 1.0

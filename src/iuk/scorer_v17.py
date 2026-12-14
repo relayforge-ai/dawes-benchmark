@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
+
+from .runner_v17 import MODEL_FAMILY_HINTS
 
 JudgeFn = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 
@@ -57,9 +60,10 @@ def grade_isa_5_1_tag(answer: str, expected_tag: str) -> dict[str, Any]:
     """Deterministic ISA-5.1 tag match (letter-number-letter patterns)."""
     expected = _norm_text(expected_tag)
     observed = _norm_text(answer)
-    # Accept exact or first token match (e.g. "FIC-101" vs "FIC-101 FEED").
-    tokens = re.findall(r"[A-Z]{1,4}-?\d{1,4}[A-Z]?", observed)
-    hit = observed == expected or expected in tokens or expected in observed
+    # Whole-tag match only: "FIC-1010" or "PTIC-101" must not satisfy "FIC-101".
+    tokens = re.findall(r"(?<![A-Z0-9])[A-Z]{1,4}-?\d{1,4}[A-Z]?(?![A-Z0-9])", observed)
+    token_set = {t.replace("-", "") for t in tokens}
+    hit = observed == expected or expected.replace("-", "") in token_set
     return {
         "score": 1.0 if hit else 0.0,
         "expected": expected,
@@ -89,9 +93,13 @@ _UNIT_ALIASES = {
 
 
 def _parse_number_unit(text: str) -> tuple[Optional[float], Optional[str]]:
+    # Only known two-word units may span whitespace; otherwise "12 mA because"
+    # would parse the unit as "MA BECAUSE".
     match = re.search(
-        r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*([A-Za-z%°/]+(?:\s*[A-Za-z]+)?)?",
+        r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*"
+        r"((?:deg\s*C|m\s+A)\b|[A-Za-z%°/]+)?",
         text.strip(),
+        flags=re.IGNORECASE,
     )
     if not match:
         return None, None
@@ -211,19 +219,15 @@ def bootstrap_mean_ci(
 
     arr = list(values)
     n = len(arr)
-    # Deterministic LCG — no numpy dependency for CI math.
-    state = seed & 0xFFFFFFFF
-
-    def _rand() -> int:
-        nonlocal state
-        state = (1664525 * state + 1013904223) & 0xFFFFFFFF
-        return state
+    # A mod-2^32 LCG reduced with ``% n`` has a low bit that strictly
+    # alternates, collapsing resamples for even n; use Mersenne Twister.
+    rng = random.Random(seed)
 
     means: list[float] = []
     for _ in range(n_resamples):
         total = 0.0
         for _i in range(n):
-            total += arr[_rand() % n]
+            total += arr[rng.randrange(n)]
         means.append(total / n)
 
     means.sort()
@@ -238,10 +242,16 @@ def bootstrap_mean_ci(
     }
 
 
+def normalize_family(family: str) -> str:
+    """Canonical family for aliases such as ``claude`` -> ``anthropic``."""
+    key = family.strip().lower()
+    return MODEL_FAMILY_HINTS.get(key, key)
+
+
 def assert_cross_family(examinee_family: str, judge_family: str) -> None:
     if not examinee_family or not judge_family:
         raise SelfJudgingError("examinee_family and judge_family are required")
-    if examinee_family.strip().lower() == judge_family.strip().lower():
+    if normalize_family(examinee_family) == normalize_family(judge_family):
         raise SelfJudgingError(
             f"judge_family={judge_family!r} must differ from "
             f"examinee_family={examinee_family!r}"
@@ -280,6 +290,8 @@ class ScorerV17:
         *,
         judge_a: Optional[JudgeFn] = None,
         judge_b: Optional[JudgeFn] = None,
+        judge_a_family: Optional[str] = None,
+        judge_b_family: Optional[str] = None,
         judge_max_tokens: int = JUDGE_MAX_TOKENS,
         judge_temperature: float = JUDGE_TEMPERATURE,
         bootstrap_resamples: int = 1000,
@@ -291,8 +303,21 @@ class ScorerV17:
             raise ValueError(
                 f"judge_max_tokens must be <= {JUDGE_MAX_TOKENS}"
             )
+        # Judge families are bound by the operator, never taken from the
+        # judge model's own (self-reported) output.
+        if judge_a is not None or judge_b is not None:
+            if not judge_a_family or not judge_b_family:
+                raise ValueError(
+                    "judge_a_family and judge_b_family are required with judges"
+                )
+            if normalize_family(judge_a_family) == normalize_family(judge_b_family):
+                raise SelfJudgingError(
+                    "dual judges must come from two different model families"
+                )
         self.judge_a = judge_a
         self.judge_b = judge_b
+        self.judge_a_family = judge_a_family
+        self.judge_b_family = judge_b_family
         self.judge_max_tokens = judge_max_tokens
         self.judge_temperature = judge_temperature
         self.bootstrap_resamples = bootstrap_resamples
@@ -362,6 +387,10 @@ class ScorerV17:
                 "Dual-judge callables required for open-ended items; "
                 "inject offline mocks — no live API spend by default."
             )
+        assert self.judge_a_family is not None and self.judge_b_family is not None
+        # Before any judge call, so a self-judging config never spends.
+        assert_cross_family(examinee_family, self.judge_a_family)
+        assert_cross_family(examinee_family, self.judge_b_family)
 
         request_base = {
             "item_id": item_id,
@@ -386,8 +415,15 @@ class ScorerV17:
         parsed_a = _parse_judge_json(raw_a)
         parsed_b = _parse_judge_json(raw_b)
 
-        assert_cross_family(examinee_family, parsed_a["judge_family"])
-        assert_cross_family(examinee_family, parsed_b["judge_family"])
+        for parsed, bound in (
+            (parsed_a, self.judge_a_family),
+            (parsed_b, self.judge_b_family),
+        ):
+            if normalize_family(parsed["judge_family"]) != normalize_family(bound):
+                raise SelfJudgingError(
+                    f"judge reported family {parsed['judge_family']!r} but is "
+                    f"bound to {bound!r}"
+                )
 
         score = (parsed_a["score"] + parsed_b["score"]) / 2.0
         # Disagreement: absolute score gap > 0.25 on [0,1] → SME tie-break.
