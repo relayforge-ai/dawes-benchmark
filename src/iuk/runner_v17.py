@@ -10,13 +10,23 @@ Live HTTP transport is injected; default offline mode never spends.
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, MutableMapping, Optional, Sequence
 
-from .budget_guard import BudgetGuard
+from .budget_guard import BudgetExceededError, BudgetGuard
 
 TRUNCATED_RUNNER_ERROR = "TRUNCATED_RUNNER_ERROR"
+
+# OpenRouter normalizes to "length"; native provider values leak through
+# ``native_finish_reason`` (Anthropic "max_tokens", Gemini "MAX_TOKENS",
+# OpenAI Responses "max_output_tokens").
+TRUNCATION_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+
+
+class UnpricedResponseError(BudgetExceededError):
+    """A billed response carried no cost and no positive estimate was given."""
 
 INFERENCE_REGIMES = (
     "zero_shot_weights",
@@ -188,6 +198,9 @@ class RunnerV17:
         self.budget = budget
         self.transport = transport
         self.default_usd_estimate = float(default_usd_estimate)
+        # Check -> call -> record must be atomic, otherwise concurrent callers
+        # all pass the pre-request check against the same stale total.
+        self._spend_lock = threading.Lock()
 
     def _require_transport(self) -> TransportFn:
         if self.transport is None:
@@ -218,7 +231,6 @@ class RunnerV17:
             if estimated_usd is None
             else float(estimated_usd)
         )
-        self.budget.check_before_request(estimated_usd=estimate)
 
         messages = build_cached_messages(
             system_prefix=config.system_prefix,
@@ -233,27 +245,40 @@ class RunnerV17:
         )
         payload = build_openrouter_payload(config, messages)
         transport = self._require_transport()
-        raw = dict(transport(payload))
+        run_id = config.run_id or f"run-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+
+        with self._spend_lock:
+            self.budget.check_before_request(estimated_usd=estimate)
+            raw = dict(transport(payload))
+            usage = _extract_usage(raw)
+            reported_cost = (
+                usage_usd_cost
+                if usage_usd_cost is not None
+                else _extract_cost(usage)
+            )
+            usd_cost = float(reported_cost if reported_cost is not None else estimate)
+            self.budget.record_spend(
+                run_id=run_id,
+                provider="openrouter",
+                model_id=config.model_id,
+                prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                cached_tokens=int(usage.get("cached_tokens", 0)),
+                completion_tokens=int(usage.get("completion_tokens", 0)),
+                usd_cost=usd_cost,
+            )
+            if reported_cost is None and estimate <= 0.0:
+                raise UnpricedResponseError(
+                    "Response carried no usage.cost and estimated_usd=0; "
+                    "refusing to continue with an unpriced ledger entry."
+                )
 
         finish_reason = _extract_finish_reason(raw)
+        native_finish_reason = _extract_native_finish_reason(raw)
         content = _extract_content(raw)
-        usage = _extract_usage(raw)
-        truncated = finish_reason == "length"
-
-        run_id = config.run_id or f"run-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
-        usd_cost = float(
-            usage_usd_cost
-            if usage_usd_cost is not None
-            else usage.get("usd_cost", estimate)
-        )
-        self.budget.record_spend(
-            run_id=run_id,
-            provider="openrouter",
-            model_id=config.model_id,
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            cached_tokens=int(usage.get("cached_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
-            usd_cost=usd_cost,
+        truncated = any(
+            str(reason).lower() in TRUNCATION_FINISH_REASONS
+            for reason in (finish_reason, native_finish_reason)
+            if reason
         )
 
         result: dict[str, Any] = {
@@ -335,6 +360,22 @@ def _extract_finish_reason(raw: Mapping[str, Any]) -> Optional[str]:
         return raw.get("finish_reason")
     choice = choices[0]
     return choice.get("finish_reason") or choice.get("native_finish_reason")
+
+
+def _extract_native_finish_reason(raw: Mapping[str, Any]) -> Optional[str]:
+    choices = raw.get("choices") or []
+    if not choices:
+        return raw.get("native_finish_reason")
+    return choices[0].get("native_finish_reason")
+
+
+def _extract_cost(usage: Mapping[str, Any]) -> Optional[float]:
+    """OpenRouter usage accounting reports USD in ``usage.cost``."""
+    for key in ("cost", "usd_cost"):
+        value = usage.get(key)
+        if value is not None:
+            return float(value)
+    return None
 
 
 def _extract_content(raw: Mapping[str, Any]) -> str:
