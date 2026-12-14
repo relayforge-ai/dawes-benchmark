@@ -1,2 +1,3 @@
 pytest==9.0.3
-
+pyarrow==21.0.0
+matplotlib==3.10.7
