@@ -10,10 +10,11 @@ from __future__ import annotations
 import sqlite3
 import threading
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 
 DEFAULT_MONTHLY_CAP_USD = 45.00
@@ -35,6 +36,23 @@ CREATE TABLE IF NOT EXISTS api_spend (
 CREATE INDEX IF NOT EXISTS idx_api_spend_run_id ON api_spend(run_id);
 CREATE INDEX IF NOT EXISTS idx_api_spend_ts ON api_spend(timestamp_utc);
 """
+
+
+# One lock per ledger file so every BudgetGuard in this process, not just
+# one runner, serializes check → call → record. Other processes take the
+# SQLite reserved lock inside ``billing_lock``.
+_LEDGER_LOCKS: dict[str, threading.RLock] = {}
+_LEDGER_LOCKS_GUARD = threading.Lock()
+
+
+def _ledger_lock(db_path: Path) -> threading.RLock:
+    key = str(db_path)
+    with _LEDGER_LOCKS_GUARD:
+        lock = _LEDGER_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LEDGER_LOCKS[key] = lock
+        return lock
 
 
 class BudgetExceededError(RuntimeError):
@@ -77,19 +95,42 @@ class BudgetGuard:
 
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.db_path.resolve()
         self.monthly_cap_usd = float(monthly_cap_usd)
         self.kill_pct = float(kill_pct)
         self.hard_abort_pct = float(hard_abort_pct)
-        self._lock = threading.RLock()
+        self._lock = _ledger_lock(self.db_path)
         self._warned = False
+        # isolation_level=None is autocommit until billing_lock issues BEGIN.
+        # timeout is how long a second connection waits out an in-flight call.
         self._conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
             isolation_level=None,
+            timeout=120,
         )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
+
+    @contextmanager
+    def billing_lock(self) -> Iterator[None]:
+        """Hold the ledger across a pre-check, the provider call, and the write.
+
+        A check that commits before the write lets every concurrent caller
+        pass against the same total. The write transaction stays open for the
+        whole call so the next caller, in this process or another, observes
+        this one before its own check.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
 
     @property
     def warning_threshold_usd(self) -> float:

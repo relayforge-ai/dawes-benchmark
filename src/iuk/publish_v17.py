@@ -14,6 +14,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import pyarrow as pa  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
+
+from .runner_v17 import INFERENCE_REGIMES  # noqa: E402
+
+FOOTPRINT_COLORS = {
+    "edge_le_14b": "#2A7AC4",
+    "workstation_15_70b": "#C45E2A",
+    "frontier_api": "#0A0A0A",
+}
+SOVEREIGNTY_MARKERS = {
+    "us_allied_open": "o",
+    "non_allied_open": "^",
+    "proprietary_api": "s",
+}
+
 FOOTPRINT_CLASSES = ("edge_le_14b", "workstation_15_70b", "frontier_api")
 SOVEREIGNTY_CLASSES = ("us_allied_open", "non_allied_open", "proprietary_api")
 
@@ -80,9 +100,23 @@ def validate_row(row: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(
             f"Invalid sovereignty_class={row['sovereignty_class']!r}"
         )
+    if row["inference_regime"] not in INFERENCE_REGIMES:
+        raise ValueError(f"Invalid inference_regime={row['inference_regime']!r}")
 
     out = {c: row[c] for c in LEADERBOARD_COLUMNS}
     return out
+
+
+def pareto_frontier(points: Sequence[tuple[float, float]]) -> list[int]:
+    """Indices of points not dominated (lower x is better, higher y is better)."""
+    order = sorted(range(len(points)), key=lambda i: (points[i][0], -points[i][1]))
+    frontier: list[int] = []
+    best_y = float("-inf")
+    for i in order:
+        if points[i][1] > best_y:
+            frontier.append(i)
+            best_y = points[i][1]
+    return frontier
 
 
 class PublishV17:
@@ -123,14 +157,6 @@ class PublishV17:
     ) -> Path:
         path = path or (self.output_dir / "leaderboard.parquet")
         normalized = self.normalize_rows(rows)
-        try:
-            import pyarrow as pa
-            import pyarrow.parquet as pq
-        except ImportError as exc:  # pragma: no cover - exercised via deps
-            raise RuntimeError(
-                "pyarrow is required to export Parquet leaderboards"
-            ) from exc
-
         table = pa.Table.from_pylist(normalized)
         # Ensure stable column order for HF consumers.
         table = table.select(list(LEADERBOARD_COLUMNS))
@@ -143,46 +169,63 @@ class PublishV17:
         *,
         stem: str = "pareto",
     ) -> dict[str, Path]:
-        """Render Accuracy vs $/1k Q and Accuracy vs VRAM as SVG+PNG."""
-        import matplotlib
+        """Render Accuracy vs $/1k Q and Accuracy vs VRAM as SVG+PNG.
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
+        Color encodes footprint (weight) class, marker encodes sovereignty
+        class, and the non-dominated frontier is drawn. One chart pair covers
+        all rows, plus one pair per inference_regime present.
+        """
         normalized = self.normalize_rows(rows)
-        xs_cost = [float(r["usd_per_1k_q"]) for r in normalized]
-        xs_vram = [float(r["local_vram_gib"]) for r in normalized]
-        ys = [float(r["overall_score"]) for r in normalized]
-        labels = [str(r["model_id"]) for r in normalized]
-
         paths: dict[str, Path] = {}
 
         def _save(fig: Any, name: str) -> None:
             for ext in ("svg", "png"):
                 out = self.output_dir / f"{stem}_{name}.{ext}"
-                fig.savefig(out, bbox_inches="tight", dpi=120)
+                with plt.rc_context({"svg.fonttype": "none"}):
+                    fig.savefig(out, bbox_inches="tight", dpi=120)
                 paths[f"{name}_{ext}"] = out
             plt.close(fig)
 
-        fig1, ax1 = plt.subplots(figsize=(7.5, 5.0))
-        ax1.scatter(xs_cost, ys, c="#C45E2A", s=48, zorder=3)
-        for x, y, lab in zip(xs_cost, ys, labels):
-            ax1.annotate(lab, (x, y), textcoords="offset points", xytext=(6, 4), fontsize=8)
-        ax1.set_xlabel("USD per 1,000 questions")
-        ax1.set_ylabel("Overall accuracy")
-        ax1.set_title("IUK v1.7 Pareto — Accuracy vs $/1,000 Questions")
-        ax1.grid(True, alpha=0.25)
-        _save(fig1, "accuracy_vs_usd_per_1k")
+        def _chart(subset: Sequence[Mapping[str, Any]], x_key: str, xlabel: str, title: str, name: str) -> None:
+            points = [(float(r[x_key]), float(r["overall_score"])) for r in subset]
+            fig, ax = plt.subplots(figsize=(7.5, 5.0))
+            seen: set[tuple[str, str]] = set()
+            for r, (x, y) in zip(subset, points):
+                key = (r["footprint_class"], r["sovereignty_class"])
+                ax.scatter(
+                    [x], [y], s=56, zorder=3,
+                    c=FOOTPRINT_COLORS[key[0]],
+                    marker=SOVEREIGNTY_MARKERS[key[1]],
+                    label=None if key in seen else f"{key[0]} / {key[1]}",
+                )
+                seen.add(key)
+                ax.annotate(str(r["model_id"]), (x, y), textcoords="offset points", xytext=(6, 4), fontsize=8)
+            front = [points[i] for i in pareto_frontier(points)]
+            if len(front) > 1:
+                ax.step([p[0] for p in front], [p[1] for p in front], where="post",
+                        color="#888888", linestyle="--", zorder=2, label="Pareto frontier")
+            ax.set_xlabel(xlabel)
+            ax.set_ylabel("Overall accuracy")
+            ax.set_title(title)
+            ax.grid(True, alpha=0.25)
+            ax.legend(fontsize=7, title="footprint / sovereignty", title_fontsize=7)
+            _save(fig, name)
 
-        fig2, ax2 = plt.subplots(figsize=(7.5, 5.0))
-        ax2.scatter(xs_vram, ys, c="#0A0A0A", s=48, zorder=3)
-        for x, y, lab in zip(xs_vram, ys, labels):
-            ax2.annotate(lab, (x, y), textcoords="offset points", xytext=(6, 4), fontsize=8)
-        ax2.set_xlabel("Local VRAM (GiB)")
-        ax2.set_ylabel("Overall accuracy")
-        ax2.set_title("IUK v1.7 Pareto — Accuracy vs Local VRAM (GiB)")
-        ax2.grid(True, alpha=0.25)
-        _save(fig2, "accuracy_vs_vram")
+        strata: list[tuple[str, Sequence[Mapping[str, Any]]]] = [("", normalized)]
+        for regime in INFERENCE_REGIMES:
+            subset = [r for r in normalized if r["inference_regime"] == regime]
+            if subset:
+                strata.append((regime, subset))
+
+        for regime, subset in strata:
+            suffix = f"_{regime}" if regime else ""
+            scope = regime or "all regimes"
+            _chart(subset, "usd_per_1k_q", "USD per 1,000 questions",
+                   f"IUK v1.7 Pareto — Accuracy vs $/1,000 Questions ({scope})",
+                   f"accuracy_vs_usd_per_1k{suffix}")
+            _chart(subset, "local_vram_gib", "Local VRAM (GiB)",
+                   f"IUK v1.7 Pareto — Accuracy vs Local VRAM (GiB) ({scope})",
+                   f"accuracy_vs_vram{suffix}")
 
         return paths
 

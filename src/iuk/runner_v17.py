@@ -10,13 +10,34 @@ Live HTTP transport is injected; default offline mode never spends.
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, MutableMapping, Optional, Sequence
 
-from .budget_guard import BudgetGuard
+from .budget_guard import BudgetExceededError, BudgetGuard
 
 TRUNCATED_RUNNER_ERROR = "TRUNCATED_RUNNER_ERROR"
+
+# OpenRouter normalizes truncation to "length". Native values still arrive in
+# ``native_finish_reason`` / ``stop_reason`` (Anthropic "max_tokens", Gemini
+# "MAX_TOKENS" or "FINISH_REASON_MAX_TOKENS", Mistral "model_length", OpenAI
+# "max_output_tokens").
+TRUNCATION_FINISH_REASONS = frozenset(
+    {
+        "length",
+        "max_tokens",
+        "max_output_tokens",
+        "model_length",
+        "finish_reason_max_tokens",
+        "max_tokens_reached",
+    }
+)
+
+
+class UnpricedResponseError(BudgetExceededError):
+    """A billed response carried no cost and no positive estimate was given."""
 
 INFERENCE_REGIMES = (
     "zero_shot_weights",
@@ -47,7 +68,28 @@ MODEL_FAMILY_HINTS = {
     "llama": "meta",
     "qwen": "qwen",
     "deepseek": "deepseek",
+    "chatgpt": "openai",
+    "sonnet": "anthropic",
+    "haiku": "anthropic",
+    "opus": "anthropic",
 }
+
+# Letters that render as Latin and are used to spoof a family string.
+_FAMILY_CONFUSABLES = str.maketrans(
+    {
+        "\u0430": "a",
+        "\u0435": "e",
+        "\u043e": "o",
+        "\u0440": "p",
+        "\u0441": "c",
+        "\u0443": "y",
+        "\u0445": "x",
+        "\u0456": "i",
+        "\u0455": "s",
+        "\u03b1": "a",
+        "\u03bf": "o",
+    }
+)
 
 
 TransportFn = Callable[[Mapping[str, Any]], Mapping[str, Any]]
@@ -79,16 +121,54 @@ class RunnerConfig:
     examinee_family: Optional[str] = None
 
 
+def _canonicalize_family_text(family: str) -> str:
+    """Lowercase, drop invisible characters, fold homoglyphs."""
+    text = unicodedata.normalize("NFKC", str(family)).lower().translate(_FAMILY_CONFUSABLES)
+    cleaned = "".join(
+        ch for ch in text if unicodedata.category(ch) not in {"Cf", "Cc"}
+    )
+    return cleaned.strip()
+
+
+def _match_known_family(family: str) -> Optional[str]:
+    """Map an alias or model id onto a canonical family, if one is known."""
+    key = _canonicalize_family_text(family)
+    if not key:
+        return None
+    if key in MODEL_FAMILY_HINTS:
+        return MODEL_FAMILY_HINTS[key]
+    tokens = re.findall(r"[a-z0-9]+", key)
+    for token in tokens:
+        if token in MODEL_FAMILY_HINTS:
+            return MODEL_FAMILY_HINTS[token]
+    hints = sorted(MODEL_FAMILY_HINTS.items(), key=lambda item: len(item[0]), reverse=True)
+    for token in tokens:
+        for needle, family_name in hints:
+            if token.startswith(needle):
+                return family_name
+    for token in tokens:
+        for needle, family_name in hints:
+            if len(needle) >= 3 and needle in token:
+                return family_name
+    return None
+
+
+def normalize_family(family: str) -> str:
+    """Canonical family for aliases such as ``claude-3.5-sonnet`` -> ``anthropic``."""
+    key = _canonicalize_family_text(family)
+    matched = _match_known_family(key)
+    return matched if matched is not None else key
+
+
 def infer_model_family(model_id: str) -> str:
     """Best-effort family tag from a model identifier string."""
-    lowered = model_id.lower()
-    for needle, family in MODEL_FAMILY_HINTS.items():
-        if needle in lowered:
-            return family
-    # Strip provider/ prefixes like "openai/gpt-4o"
+    matched = _match_known_family(model_id)
+    if matched is not None:
+        return matched
+    lowered = _canonicalize_family_text(model_id)
     if "/" in lowered:
         return lowered.split("/", 1)[0]
-    return lowered.split("-", 1)[0]
+    return lowered.split("-", 1)[0] or lowered
 
 
 def resolve_max_tokens(
@@ -218,7 +298,6 @@ class RunnerV17:
             if estimated_usd is None
             else float(estimated_usd)
         )
-        self.budget.check_before_request(estimated_usd=estimate)
 
         messages = build_cached_messages(
             system_prefix=config.system_prefix,
@@ -233,28 +312,36 @@ class RunnerV17:
         )
         payload = build_openrouter_payload(config, messages)
         transport = self._require_transport()
-        raw = dict(transport(payload))
+        run_id = config.run_id or f"run-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+
+        with self.budget.billing_lock():
+            self.budget.check_before_request(estimated_usd=estimate)
+            raw = dict(transport(payload))
+            usage = _extract_usage(raw)
+            reported_cost = (
+                usage_usd_cost
+                if usage_usd_cost is not None
+                else _extract_cost(usage)
+            )
+            usd_cost = float(reported_cost if reported_cost is not None else estimate)
+            self.budget.record_spend(
+                run_id=run_id,
+                provider="openrouter",
+                model_id=config.model_id,
+                prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                cached_tokens=int(usage.get("cached_tokens", 0)),
+                completion_tokens=int(usage.get("completion_tokens", 0)),
+                usd_cost=usd_cost,
+            )
+            if reported_cost is None and estimate <= 0.0:
+                raise UnpricedResponseError(
+                    "Response carried no usage.cost and estimated_usd=0; "
+                    "refusing to continue with an unpriced ledger entry."
+                )
 
         finish_reason = _extract_finish_reason(raw)
         content = _extract_content(raw)
-        usage = _extract_usage(raw)
-        truncated = finish_reason == "length"
-
-        run_id = config.run_id or f"run-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
-        usd_cost = float(
-            usage_usd_cost
-            if usage_usd_cost is not None
-            else usage.get("usd_cost", estimate)
-        )
-        self.budget.record_spend(
-            run_id=run_id,
-            provider="openrouter",
-            model_id=config.model_id,
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            cached_tokens=int(usage.get("cached_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
-            usd_cost=usd_cost,
-        )
+        truncated = any(_is_truncation_reason(reason) for reason in _truncation_signals(raw))
 
         result: dict[str, Any] = {
             "run_id": run_id,
@@ -331,24 +418,85 @@ class RunnerV17:
 
 def _extract_finish_reason(raw: Mapping[str, Any]) -> Optional[str]:
     choices = raw.get("choices") or []
-    if not choices:
-        return raw.get("finish_reason")
-    choice = choices[0]
-    return choice.get("finish_reason") or choice.get("native_finish_reason")
+    source: Mapping[str, Any] = (
+        choices[0] if choices and isinstance(choices[0], Mapping) else raw
+    )
+    for key in ("finish_reason", "native_finish_reason", "stop_reason"):
+        value = source.get(key)
+        if value:
+            return str(value)
+    return None
 
 
-def _extract_content(raw: Mapping[str, Any]) -> str:
+def _reason_key(reason: object) -> str:
+    return str(reason).strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _is_truncation_reason(reason: object) -> bool:
+    if reason is None:
+        return False
+    key = _reason_key(reason)
+    if not key:
+        return False
+    if key in TRUNCATION_FINISH_REASONS:
+        return True
+    # Prefixed provider enums, e.g. FINISH_REASON_MAX_TOKENS.
+    return key.startswith("finish_reason_") and (
+        key.endswith("max_tokens")
+        or key.endswith("max_output_tokens")
+        or key.endswith("model_length")
+        or key == "finish_reason_length"
+    )
+
+
+def _truncation_signals(raw: Mapping[str, Any]) -> list[object]:
+    """Finish signals from OpenRouter choices and from native provider bodies."""
+    signals: list[object] = []
+
+    def add(value: object) -> None:
+        if value is None:
+            return
+        if isinstance(value, str) and not value.strip():
+            return
+        signals.append(value)
+
     choices = raw.get("choices") or []
-    if not choices:
-        return str(raw.get("content", ""))
-    message = choices[0].get("message") or {}
-    content = message.get("content", "")
+    if choices and isinstance(choices[0], Mapping):
+        choice = choices[0]
+        for key in ("finish_reason", "native_finish_reason", "stop_reason"):
+            add(choice.get(key))
+    for key in ("finish_reason", "native_finish_reason", "stop_reason"):
+        add(raw.get(key))
+    incomplete = raw.get("incomplete_details")
+    if isinstance(incomplete, Mapping):
+        add(incomplete.get("reason"))
+    return signals
+
+
+def _extract_cost(usage: Mapping[str, Any]) -> Optional[float]:
+    """OpenRouter usage accounting reports USD in ``usage.cost``."""
+    for key in ("cost", "usd_cost"):
+        value = usage.get(key)
+        if value is not None:
+            return float(value)
+    return None
+
+
+def _coerce_text(content: Any) -> str:
     if isinstance(content, list):
         return "".join(
             part.get("text", "") if isinstance(part, Mapping) else str(part)
             for part in content
         )
     return str(content or "")
+
+
+def _extract_content(raw: Mapping[str, Any]) -> str:
+    choices = raw.get("choices") or []
+    if not choices:
+        return _coerce_text(raw.get("content", ""))
+    message = choices[0].get("message") or {}
+    return _coerce_text(message.get("content", ""))
 
 
 def _extract_usage(raw: Mapping[str, Any]) -> MutableMapping[str, Any]:
